@@ -1,0 +1,198 @@
+//! End-to-end: start the real binary, register listeners over UDP, relay audio, read the SSE feed.
+
+use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use std::io::{Read, Write};
+use std::net::{TcpStream, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const KEY: &str = "43g5szJ8";
+const SALT: &str = "2GHh5T3v";
+const SECRET: &str = "ping-secret";
+const CLIENTS_PORT: u16 = 46123;
+const AUDIO_PORT: u16 = 46124;
+const WEB_PORT: u16 = 46125;
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start() -> Server {
+    start_with(CLIENTS_PORT, AUDIO_PORT, WEB_PORT, &[])
+}
+
+fn start_with(clients_port: u16, audio_port: u16, web_port: u16, extra: &[(&str, &str)]) -> Server {
+    let child = Command::new(env!("CARGO_BIN_EXE_relay-server"))
+        .env("ENCRYPTION_KEY", KEY)
+        .env("ENCRYPTION_SALT", SALT)
+        .env("PING_SECRET", SECRET)
+        .env("CLIENTS_PORT", clients_port.to_string())
+        .env("AUDIO_PORT", audio_port.to_string())
+        .env("WEB_URL", "127.0.0.1")
+        .env("WEB_PORT", web_port.to_string())
+        .env("UDP_BIND", "127.0.0.1")
+        .env("LOG_LEVEL", "debug")
+        .envs(extra.iter().copied())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn relay-server");
+    let server = Server(child);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", web_port)).is_err() {
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server
+}
+
+fn encrypt(plain: &str) -> Vec<u8> {
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(KEY.as_bytes(), SALT.as_bytes(), 65_536, &mut key);
+    cbc::Encryptor::<aes::Aes256>::new(&key.into(), &[0u8; 16].into())
+        .encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes())
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn listener() -> UdpSocket {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    s
+}
+
+fn ping(sock: &UdpSocket, secret: &str, ts: i64) {
+    ping_to(sock, secret, ts, CLIENTS_PORT);
+}
+
+fn ping_to(sock: &UdpSocket, secret: &str, ts: i64, clients_port: u16) {
+    let msg = encrypt(&format!(
+        "{secret}|51ba91bf-6b44-470f-9639-afb6687e34a5|{ts}"
+    ));
+    sock.send_to(&msg, ("127.0.0.1", clients_port)).unwrap();
+}
+
+fn sse_first_event() -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", WEB_PORT)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(b"GET /api/clients HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "sse closed early");
+        acc.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&acc);
+        if let Some(i) = text.find("data: ") {
+            if let Some(j) = text[i..].find("\n\n") {
+                assert!(text.starts_with("HTTP/1.1 200 OK"));
+                assert!(text.contains("text/event-stream"));
+                return text[i + 6..i + j].to_string();
+            }
+        }
+    }
+}
+
+#[test]
+fn relays_audio_only_to_validly_registered_clients() {
+    let _server = start();
+
+    let good = listener();
+    let stale = listener(); // replayed old ping: must be rejected (bug #1 in the Scala version)
+    let wrong = listener(); // wrong secret
+    let garbage = listener(); // not even encrypted
+
+    ping(&good, SECRET, now_secs());
+    ping(&stale, SECRET, now_secs() - 3600);
+    ping(&wrong, "nope", now_secs());
+    garbage
+        .send_to(b"hello", ("127.0.0.1", CLIENTS_PORT))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let audio: Vec<u8> = (0..1200u32).map(|i| (i * 7) as u8).collect();
+    source.send_to(&audio, ("127.0.0.1", AUDIO_PORT)).unwrap();
+
+    let mut buf = [0u8; 9000];
+    let (n, from) = good
+        .recv_from(&mut buf)
+        .expect("registered client receives audio");
+    assert_eq!(&buf[..n], &audio[..]);
+    assert_eq!(
+        from.port(),
+        CLIENTS_PORT,
+        "audio must come from the clients port (NAT traversal)"
+    );
+
+    for (name, s) in [
+        ("stale", &stale),
+        ("wrong secret", &wrong),
+        ("garbage", &garbage),
+    ] {
+        assert!(
+            s.recv_from(&mut buf).is_err(),
+            "{name} client must not receive audio"
+        );
+    }
+
+    let json = sse_first_event();
+    let good_port = good.local_addr().unwrap().port();
+    assert!(
+        json.starts_with(r#"{"clients":[{"ip":"127.0.0.1","port":"#),
+        "{json}"
+    );
+    assert!(json.contains(&format!("\"port\":{good_port},")), "{json}");
+    assert_eq!(json.matches("\"ip\"").count(), 1, "{json}");
+
+    let mut s = TcpStream::connect(("127.0.0.1", WEB_PORT)).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).unwrap();
+    assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("Active radio clients"));
+}
+
+#[test]
+fn drops_audio_from_sources_outside_the_allowlist() {
+    let (clients_port, audio_port, web_port) = (46133, 46134, 46135);
+    let _server = start_with(
+        clients_port,
+        audio_port,
+        web_port,
+        &[("AUDIO_ALLOWED_SOURCES", "10.9.9.9, 127.0.0.1")],
+    );
+
+    let client = listener();
+    ping_to(&client, SECRET, now_secs(), clients_port);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut buf = [0u8; 2048];
+
+    // 127.0.0.2 is loopback too, but not in the list.
+    let intruder = UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2");
+    intruder
+        .send_to(b"injected", ("127.0.0.1", audio_port))
+        .unwrap();
+    assert!(
+        client.recv_from(&mut buf).is_err(),
+        "audio from a non-allowed source must be dropped"
+    );
+
+    let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+    source
+        .send_to(b"legit audio", ("127.0.0.1", audio_port))
+        .unwrap();
+    let (n, _) = client
+        .recv_from(&mut buf)
+        .expect("audio from an allowed source is relayed");
+    assert_eq!(&buf[..n], b"legit audio");
+}
