@@ -61,15 +61,18 @@ jobs:
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -l dist
 
+      - name: Shellcheck install script
+        run: shellcheck deploy/install.sh
+
       - name: Test install script (systemd on the runner)
         run: |
-          shellcheck deploy/install.sh
+          is_active() { systemctl is-active --quiet relay-server; }
           archive="dist/relay-server-${{ steps.version.outputs.version }}-$TARGET.tar.gz"
 
           # 1. no config and no terminal: example config installed, service not started
           sudo deploy/install.sh --from-file "$archive" </dev/null
           sudo test -f /etc/relay-server.env
-          ! systemctl is-active --quiet relay-server
+          if is_active; then echo "service must not start without a config"; exit 1; fi
 
           # 2. with a config: service enabled, started, serving the status page
           printf '%s\n' 'ENCRYPTION_KEY="k"' 'ENCRYPTION_SALT="s"' 'PING_SECRET="p \"quoted\""' 'WEB_URL=127.0.0.1' \
@@ -77,7 +80,8 @@ jobs:
           sudo deploy/install.sh --from-file "$archive" </dev/null
           systemctl is-active relay-server
           systemctl is-enabled relay-server
-          curl -fsS http://127.0.0.1:8080/ | grep -q "Active radio clients"
+          curl -fsS -o page.html http://127.0.0.1:8080/
+          grep -q "Active radio clients" page.html
 
           # 3. running it again upgrades in place and restarts
           sudo deploy/install.sh --from-file "$archive" </dev/null | tee install.log
@@ -87,8 +91,12 @@ jobs:
           # 4. uninstall removes the service but keeps the config
           sudo deploy/install.sh --uninstall
           test ! -e /usr/local/bin/relay-server
-          ! systemctl is-active --quiet relay-server
+          if is_active; then echo "service still running after uninstall"; exit 1; fi
           sudo test -f /etc/relay-server.env
+
+      - name: Service log (on failure)
+        if: failure()
+        run: sudo journalctl -u relay-server --no-pager -n 50 || true
 
       - uses: actions/upload-artifact@v4
         with:

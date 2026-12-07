@@ -80,8 +80,9 @@ fi
 
 tar -xzf "$archive" -C "$work"
 dir=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'relay-server-*' | head -n 1)
-[ -n "$dir" ] && [ -f "$dir/relay-server" ] && [ -f "$dir/relay-server.service" ] ||
+if [ -z "$dir" ] || [ ! -f "$dir/relay-server" ] || [ ! -f "$dir/relay-server.service" ]; then
   die "unexpected archive layout"
+fi
 
 # The binary must start and reject an empty config (exit code 2) before it replaces anything.
 set +e
@@ -113,13 +114,16 @@ ask() { # ask VAR "prompt" [default] [secret]
       read -rp "$2${3:+ [$3]}: " value </dev/tty
     fi
     value=${value:-${3:-}}
-    [ -n "$value" ] || [ "${4:-}" != secret ] && break
+    if [ -n "$value" ] || [ "${4:-}" != secret ]; then
+      break
+    fi
     echo "  a value is required" >/dev/tty
   done
   printf -v "$1" '%s' "$value"
 }
 
 configured=yes
+key="" salt="" ping="" sources="" web=""
 if [ -f "$ENV_FILE" ]; then
   echo "keeping existing config $ENV_FILE"
 elif (exec </dev/tty) 2>/dev/null; then
