@@ -30,6 +30,40 @@ cargo build --release
 docker build -t radioware/relay .
 ```
 
+## Install on Debian (systemd)
+
+Each `vX.Y.Z` tag publishes a static x86_64 Linux binary on the GitHub Releases page.
+The archive also contains the systemd unit and an example config.
+
+```sh
+V=0.8.0
+curl -LO https://github.com/stefanolande/relay-server-rs/releases/download/v$V/relay-server-$V-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/stefanolande/relay-server-rs/releases/download/v$V/relay-server-$V-x86_64-unknown-linux-musl.tar.gz.sha256
+sha256sum -c relay-server-$V-x86_64-unknown-linux-musl.tar.gz.sha256
+tar xzf relay-server-$V-x86_64-unknown-linux-musl.tar.gz
+cd relay-server-$V-x86_64-unknown-linux-musl
+
+sudo install -m 755 relay-server /usr/local/bin/relay-server
+sudo install -m 644 relay-server.service /etc/systemd/system/relay-server.service
+# first install only: create the config, then edit the secrets
+sudo install -m 600 relay-server.env.example /etc/relay-server.env
+sudoedit /etc/relay-server.env
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now relay-server
+journalctl -u relay-server -f
+```
+
+To upgrade, install the new binary and run `sudo systemctl restart relay-server`.
+
+Firewall:
+- UDP 64123 must be open to everyone, because listeners ping it from anywhere.
+- UDP 40000 should be open only to the audio source.
+- Keep the web page on `127.0.0.1` unless it's behind authentication, because it lists listener IPs.
+
+To publish a release, bump `version` in `Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+The workflow refuses a tag that doesn't match `Cargo.toml`.
+
 ## Differences from the Scala version
 
 - **Ping timestamps are checked in both directions.** The old check accepted any past timestamp, which allowed replays.

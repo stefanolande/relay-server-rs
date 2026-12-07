@@ -1,0 +1,28 @@
+[Unit]
+Description=Radioware relay server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/relay-server
+EnvironmentFile=/etc/relay-server.env
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+# Exit code 2 means invalid configuration: fix /etc/relay-server.env instead of restart-looping.
+RestartPreventExitStatus=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
