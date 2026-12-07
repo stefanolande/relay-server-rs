@@ -1,6 +1,6 @@
 [package]
 name = "relay-server"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.75"
 description = "UDP audio relay server for the Radioware project"
@@ -12,9 +12,13 @@ aes = "0.8"
 cbc = "0.1"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = { version = "0.10", default-features = false }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+hmac = "0.12"
 
 [dev-dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
 
 [profile.release]
 opt-level = "s"

@@ -17,12 +17,25 @@ It keeps the same wire protocol and ports, so existing clients work unchanged.
 | `UDP_BIND` | `0.0.0.0` | UDP bind address (use `::` for dual-stack IPv6) |
 | `AUDIO_BIND` | *(same as `UDP_BIND`)* | bind address of the audio input socket only, e.g. `127.0.0.1` or a Tailscale IP, so `AUDIO_PORT` is not reachable from the internet |
 | `MAX_CLIENTS` | `100` | listeners beyond this are refused (existing ones keep refreshing), which caps outgoing bandwidth at about 27 kbit/s each |
+| `ACCEPT_LEGACY_PINGS` | `true` | also accept old zero-IV CBC pings (no integrity check). Turn off once every client sends v2 pings |
 | `UDP_PACKET_SIZE` | `8192` | larger datagrams are dropped, not truncated |
 | `CLIENT_TTL` | `10` | seconds a listener stays registered after its last ping |
 | `CLIENT_EXPIRATION_CHECK` | `1` | seconds between expiry sweeps |
 | `PING_MAX_SKEW` | `15` | max \|server time − ping time\| in seconds |
 | `SSE_INTERVAL` | `1` | seconds between updates on `/api/clients` |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
+
+## Ping format
+
+Listeners send `secret|uuid|epochSeconds` every second. The AES master key is
+PBKDF2-HMAC-SHA256(`ENCRYPTION_KEY`, `ENCRYPTION_SALT`, 65 536 rounds, 256 bit).
+
+- **v2** (current): `0x02 | 12-byte random nonce | AES-256-GCM ciphertext | 16-byte tag`, AAD `radioware-ping-v2`,
+  GCM key = HMAC-SHA256(master, `radioware-ping-v2 aes-gcm key`). Tampered pings fail the tag, and a nonce seen
+  in the last 2 × `PING_MAX_SKEW` seconds is rejected, so a captured ping can't be replayed from another address.
+- **legacy**: AES-256-CBC, PKCS#7, all-zero IV, no IV on the wire. Accepted while `ACCEPT_LEGACY_PINGS=true`.
+
+Rollout: deploy the relay (both accepted), update the apps, then set `ACCEPT_LEGACY_PINGS=false`.
 
 ## Build / run
 

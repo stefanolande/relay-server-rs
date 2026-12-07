@@ -10,6 +10,7 @@ pub struct Config {
     pub udp_bind: String,
     pub audio_bind: String,
     pub max_clients: usize,
+    pub accept_legacy_pings: bool,
     pub clients_port: u16,
     pub audio_port: u16,
     pub udp_packet_size: usize,
@@ -68,6 +69,7 @@ impl Config {
                 .unwrap_or_else(|| udp_bind.clone()),
             udp_bind,
             max_clients: num(&get, &mut errors, "MAX_CLIENTS", 100),
+            accept_legacy_pings: num(&get, &mut errors, "ACCEPT_LEGACY_PINGS", true),
             clients_port: num(&get, &mut errors, "CLIENTS_PORT", 64123),
             audio_port: num(&get, &mut errors, "AUDIO_PORT", 40000),
             udp_packet_size: num(&get, &mut errors, "UDP_PACKET_SIZE", 8192),
@@ -115,7 +117,7 @@ impl Config {
     /// Loggable summary. Secrets are intentionally left out.
     pub fn summary(&self) -> String {
         format!(
-            "web={}:{} udp_bind={} audio_bind={} clients_port={} audio_port={} audio_allowed_sources={} max_clients={} \
+            "web={}:{} udp_bind={} audio_bind={} clients_port={} audio_port={} audio_allowed_sources={} max_clients={} accept_legacy_pings={} \
              udp_packet_size={} client_ttl={}s \
              expiration_check={}s ping_max_skew={}s sse_interval={}s",
             self.web_url,
@@ -126,6 +128,7 @@ impl Config {
             self.audio_port,
             self.audio_allowed_sources,
             self.max_clients,
+            self.accept_legacy_pings,
             self.udp_packet_size,
             self.client_ttl.as_secs(),
             self.client_expiration_check.as_secs(),
@@ -173,6 +176,10 @@ mod tests {
             ("0.0.0.0", "0.0.0.0")
         );
         assert_eq!(c.max_clients, 100);
+        assert!(
+            c.accept_legacy_pings,
+            "legacy pings accepted during the rollout"
+        );
         assert!(!c.summary().contains("xyz"), "no secrets in summary");
     }
 

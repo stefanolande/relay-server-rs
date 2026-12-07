@@ -56,6 +56,30 @@ fn encrypt(plain: &str) -> Vec<u8> {
         .encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes())
 }
 
+/// v2 ping: `0x02 | nonce | AES-256-GCM(ciphertext) | tag`, see src/crypto.rs.
+fn encrypt_v2(plain: &str, nonce: [u8; 12]) -> Vec<u8> {
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use hmac::Mac;
+    let mut master = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(KEY.as_bytes(), SALT.as_bytes(), 65_536, &mut master);
+    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&master).unwrap();
+    mac.update(b"radioware-ping-v2 aes-gcm key");
+    let key: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut body = plain.as_bytes().to_vec();
+    let tag = aes_gcm::Aes256Gcm::new(&key.into())
+        .encrypt_in_place_detached(
+            aes_gcm::Nonce::from_slice(&nonce),
+            b"radioware-ping-v2",
+            &mut body,
+        )
+        .unwrap();
+    let mut wire = vec![0x02];
+    wire.extend_from_slice(&nonce);
+    wire.extend_from_slice(&body);
+    wire.extend_from_slice(&tag);
+    wire
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -195,4 +219,50 @@ fn drops_audio_from_sources_outside_the_allowlist() {
         .recv_from(&mut buf)
         .expect("audio from an allowed source is relayed");
     assert_eq!(&buf[..n], b"legit audio");
+}
+
+#[test]
+fn v2_pings_register_and_cannot_be_replayed() {
+    let (clients_port, audio_port, web_port) = (46143, 46144, 46145);
+    let _server = start_with(
+        clients_port,
+        audio_port,
+        web_port,
+        &[("ACCEPT_LEGACY_PINGS", "false")],
+    );
+
+    let plain = format!(
+        "{SECRET}|51ba91bf-6b44-470f-9639-afb6687e34a5|{}",
+        now_secs()
+    );
+    let captured = encrypt_v2(&plain, [42; 12]);
+
+    let client = listener();
+    client
+        .send_to(&captured, ("127.0.0.1", clients_port))
+        .unwrap();
+    let attacker = listener(); // replays the exact bytes from another address
+    std::thread::sleep(Duration::from_millis(200));
+    attacker
+        .send_to(&captured, ("127.0.0.1", clients_port))
+        .unwrap();
+    let legacy = listener(); // old app, but legacy pings are switched off
+    ping_to(&legacy, SECRET, now_secs(), clients_port);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+    source.send_to(b"audio", ("127.0.0.1", audio_port)).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = client
+        .recv_from(&mut buf)
+        .expect("v2 client receives audio");
+    assert_eq!(&buf[..n], b"audio");
+    assert!(
+        attacker.recv_from(&mut buf).is_err(),
+        "replayed v2 ping must not register"
+    );
+    assert!(
+        legacy.recv_from(&mut buf).is_err(),
+        "legacy ping must be refused when ACCEPT_LEGACY_PINGS=false"
+    );
 }
