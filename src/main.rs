@@ -1,7 +1,7 @@
 //! Radioware relay server.
 //!
-//! * Listeners send an encrypted ping (`secret|uuid|epochSeconds`, AES-GCM v2 or legacy CBC, see
-//!   `crypto.rs`) to `CLIENTS_PORT` (UDP).
+//! * Listeners send an AES-256-GCM encrypted ping (`secret|uuid|epochSeconds`, see `crypto.rs`)
+//!   to `CLIENTS_PORT` (UDP). A replayed nonce is ignored.
 //! * Valid pings register the sender's address for `CLIENT_TTL` seconds.
 //! * Every datagram received on `AUDIO_PORT` (UDP) is forwarded to all registered listeners,
 //!   sent from the `CLIENTS_PORT` socket so it traverses the NAT mapping the ping opened.
@@ -19,7 +19,7 @@ mod time;
 
 use allowlist::Allowlist;
 use config::Config;
-use crypto::{Crypto, Format};
+use crypto::Crypto;
 use ping::Ping;
 use registry::{Registration, Registry};
 use replay::ReplayCache;
@@ -43,9 +43,6 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         cfg.summary()
     );
-    if cfg.accept_legacy_pings {
-        warn!("ACCEPT_LEGACY_PINGS is on: unauthenticated zero-IV pings from old clients are accepted; turn it off once every client sends v2 pings");
-    }
     if cfg.audio_allowed_sources.is_empty() {
         warn!("AUDIO_ALLOWED_SOURCES is not set: audio from ANY address will be relayed to all listeners");
     }
@@ -74,11 +71,7 @@ fn main() -> ExitCode {
 }
 
 async fn run(cfg: Config) -> io::Result<()> {
-    let crypto = Crypto::new(
-        &cfg.encryption_key,
-        &cfg.encryption_salt,
-        cfg.accept_legacy_pings,
-    );
+    let crypto = Crypto::new(&cfg.encryption_key, &cfg.encryption_salt);
 
     let clients_socket = bind_udp(&cfg.udp_bind, cfg.clients_port).await?;
     let audio_socket = bind_udp(&cfg.audio_bind, cfg.audio_port).await?;
@@ -141,7 +134,7 @@ async fn registration_loop(
             debug!("ping from {src}: packet too large, ignored");
             continue;
         }
-        let Some((plain, format)) = crypto.decrypt(&mut buf[..n]) else {
+        let Some((plain, nonce)) = crypto.decrypt(&mut buf[..n]) else {
             debug!("ping from {src}: cannot decrypt, ignored");
             continue;
         };
@@ -158,14 +151,9 @@ async fn registration_loop(
             debug!("ping from {src}: wrong secret or timestamp out of window, ignored");
             continue;
         }
-        match format {
-            Format::V2 { nonce } => {
-                if !replays.check_and_insert(nonce, now.as_secs() as i64) {
-                    debug!("ping from {src}: replayed nonce, ignored");
-                    continue;
-                }
-            }
-            Format::Legacy => debug!("ping from {src}: legacy format"),
+        if !replays.check_and_insert(nonce, now.as_secs() as i64) {
+            debug!("ping from {src}: replayed nonce, ignored");
+            continue;
         }
         match registry.lock().unwrap().register(src, ping.identifier, now) {
             Registration::New => info!("client {src} registered"),

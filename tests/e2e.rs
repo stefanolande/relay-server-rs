@@ -1,6 +1,5 @@
 //! End-to-end: start the real binary, register listeners over UDP, relay audio, read the SSE feed.
 
-use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
@@ -49,13 +48,6 @@ fn start_with(clients_port: u16, audio_port: u16, web_port: u16, extra: &[(&str,
     server
 }
 
-fn encrypt(plain: &str) -> Vec<u8> {
-    let mut key = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(KEY.as_bytes(), SALT.as_bytes(), 65_536, &mut key);
-    cbc::Encryptor::<aes::Aes256>::new(&key.into(), &[0u8; 16].into())
-        .encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes())
-}
-
 /// v2 ping: `0x02 | nonce | AES-256-GCM(ciphertext) | tag`, see src/crypto.rs.
 fn encrypt_v2(plain: &str, nonce: [u8; 12]) -> Vec<u8> {
     use aes_gcm::aead::{AeadInPlace, KeyInit};
@@ -80,6 +72,30 @@ fn encrypt_v2(plain: &str, nonce: [u8; 12]) -> Vec<u8> {
     wire
 }
 
+/// Distinct per call within a test run (no RNG dependency needed).
+fn rand_nonce() -> [u8; 12] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&n.to_le_bytes());
+    out[8..].copy_from_slice(&t.to_le_bytes());
+    out
+}
+
+/// A valid ping in the old zero-IV AES-CBC format, which the relay must refuse.
+fn encrypt_legacy(plain: &str) -> Vec<u8> {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(KEY.as_bytes(), SALT.as_bytes(), 65_536, &mut key);
+    cbc::Encryptor::<aes::Aes256>::new(&key.into(), &[0u8; 16].into())
+        .encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes())
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -99,9 +115,10 @@ fn ping(sock: &UdpSocket, secret: &str, ts: i64) {
 }
 
 fn ping_to(sock: &UdpSocket, secret: &str, ts: i64, clients_port: u16) {
-    let msg = encrypt(&format!(
-        "{secret}|51ba91bf-6b44-470f-9639-afb6687e34a5|{ts}"
-    ));
+    let msg = encrypt_v2(
+        &format!("{secret}|51ba91bf-6b44-470f-9639-afb6687e34a5|{ts}"),
+        rand_nonce(),
+    );
     sock.send_to(&msg, ("127.0.0.1", clients_port)).unwrap();
 }
 
@@ -224,12 +241,7 @@ fn drops_audio_from_sources_outside_the_allowlist() {
 #[test]
 fn v2_pings_register_and_cannot_be_replayed() {
     let (clients_port, audio_port, web_port) = (46143, 46144, 46145);
-    let _server = start_with(
-        clients_port,
-        audio_port,
-        web_port,
-        &[("ACCEPT_LEGACY_PINGS", "false")],
-    );
+    let _server = start_with(clients_port, audio_port, web_port, &[]);
 
     let plain = format!(
         "{SECRET}|51ba91bf-6b44-470f-9639-afb6687e34a5|{}",
@@ -246,8 +258,16 @@ fn v2_pings_register_and_cannot_be_replayed() {
     attacker
         .send_to(&captured, ("127.0.0.1", clients_port))
         .unwrap();
-    let legacy = listener(); // old app, but legacy pings are switched off
-    ping_to(&legacy, SECRET, now_secs(), clients_port);
+    let legacy = listener(); // old app: zero-IV CBC ping
+    legacy
+        .send_to(
+            &encrypt_legacy(&format!(
+                "{SECRET}|51ba91bf-6b44-470f-9639-afb6687e34a5|{}",
+                now_secs()
+            )),
+            ("127.0.0.1", clients_port),
+        )
+        .unwrap();
     std::thread::sleep(Duration::from_millis(300));
 
     let source = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -263,6 +283,6 @@ fn v2_pings_register_and_cannot_be_replayed() {
     );
     assert!(
         legacy.recv_from(&mut buf).is_err(),
-        "legacy ping must be refused when ACCEPT_LEGACY_PINGS=false"
+        "legacy zero-IV pings are no longer accepted"
     );
 }
