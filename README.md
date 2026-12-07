@@ -15,6 +15,8 @@ It keeps the same wire protocol and ports, so existing clients work unchanged.
 | `AUDIO_PORT` | `40000` | UDP: audio in |
 | `AUDIO_ALLOWED_SOURCES` | *(empty = any)* | comma-separated IPs/CIDRs allowed to send audio, e.g. `203.0.113.7,10.0.0.0/8` |
 | `UDP_BIND` | `0.0.0.0` | UDP bind address (use `::` for dual-stack IPv6) |
+| `AUDIO_BIND` | *(same as `UDP_BIND`)* | bind address of the audio input socket only, e.g. `127.0.0.1` or a Tailscale IP, so `AUDIO_PORT` is not reachable from the internet |
+| `MAX_CLIENTS` | `100` | listeners beyond this are refused (existing ones keep refreshing), which caps outgoing bandwidth at about 27 kbit/s each |
 | `UDP_PACKET_SIZE` | `8192` | larger datagrams are dropped, not truncated |
 | `CLIENT_TTL` | `10` | seconds a listener stays registered after its last ping |
 | `CLIENT_EXPIRATION_CHECK` | `1` | seconds between expiry sweeps |

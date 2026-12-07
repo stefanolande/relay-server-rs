@@ -19,7 +19,7 @@ use allowlist::Allowlist;
 use config::Config;
 use crypto::Crypto;
 use ping::Ping;
-use registry::Registry;
+use registry::{Registration, Registry};
 use std::io;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -71,7 +71,7 @@ async fn run(cfg: Config) -> io::Result<()> {
     let crypto = Crypto::new(&cfg.encryption_key, &cfg.encryption_salt);
 
     let clients_socket = bind_udp(&cfg.udp_bind, cfg.clients_port).await?;
-    let audio_socket = bind_udp(&cfg.udp_bind, cfg.audio_port).await?;
+    let audio_socket = bind_udp(&cfg.audio_bind, cfg.audio_port).await?;
     let listener = TcpListener::bind((cfg.web_url.as_str(), cfg.web_port))
         .await
         .map_err(|e| {
@@ -87,7 +87,7 @@ async fn run(cfg: Config) -> io::Result<()> {
         listener.local_addr()?
     );
 
-    let registry = Arc::new(Mutex::new(Registry::new(cfg.client_ttl)));
+    let registry = Arc::new(Mutex::new(Registry::new(cfg.client_ttl, cfg.max_clients)));
 
     tokio::select! {
         r = registration_loop(&clients_socket, &crypto, &registry, &cfg) => r,
@@ -142,10 +142,13 @@ async fn registration_loop(
             debug!("ping from {src}: wrong secret or timestamp out of window, ignored");
             continue;
         }
-        if registry.lock().unwrap().register(src, ping.identifier, now) {
-            info!("client {src} registered");
-        } else {
-            debug!("client {src} refreshed");
+        match registry.lock().unwrap().register(src, ping.identifier, now) {
+            Registration::New => info!("client {src} registered"),
+            Registration::Refreshed => debug!("client {src} refreshed"),
+            Registration::Full => warn!(
+                "client {src} refused: MAX_CLIENTS ({}) listeners already registered",
+                cfg.max_clients
+            ),
         }
     }
 }

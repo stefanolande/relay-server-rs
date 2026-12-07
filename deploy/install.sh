@@ -123,7 +123,7 @@ ask() { # ask VAR "prompt" [default] [secret]
 }
 
 configured=yes
-key="" salt="" ping="" sources="" web=""
+key="" salt="" ping="" audio_bind="" sources="" web=""
 if [ -f "$ENV_FILE" ]; then
   echo "keeping existing config $ENV_FILE"
 elif (exec </dev/tty) 2>/dev/null; then
@@ -132,6 +132,7 @@ elif (exec </dev/tty) 2>/dev/null; then
   ask key "ENCRYPTION_KEY" "" secret
   ask salt "ENCRYPTION_SALT" "" secret
   ask ping "PING_SECRET" "" secret
+  ask audio_bind "Audio input bind address (AUDIO_BIND: 127.0.0.1 if the source runs here, else this machine's Tailscale IP)" "127.0.0.1"
   ask sources "IPs/CIDRs allowed to send audio (AUDIO_ALLOWED_SOURCES, empty = anyone)" ""
   ask web "Web page bind address (WEB_URL)" "127.0.0.1"
   (
@@ -141,6 +142,7 @@ elif (exec </dev/tty) 2>/dev/null; then
       echo "ENCRYPTION_KEY=$(quote "$key")"
       echo "ENCRYPTION_SALT=$(quote "$salt")"
       echo "PING_SECRET=$(quote "$ping")"
+      echo "AUDIO_BIND=$(quote "$audio_bind")"
       echo "AUDIO_ALLOWED_SOURCES=$(quote "$sources")"
       echo "WEB_URL=$(quote "$web")"
       echo "WEB_PORT=8080"
@@ -178,8 +180,9 @@ if [ -n "$previous" ]; then
   echo "relay-server upgraded and restarted."
 else
   echo "relay-server is running. Remember the firewall:"
-  echo "  - UDP 64123 open to everyone (listener pings)"
-  echo "  - UDP 40000 open only to the audio source"
+  echo "  - UDP 64123 open to everyone (listener pings): forward it on the router, and"
+  echo "    'sudo ufw allow 64123/udp' if ufw is active"
+  echo "  - UDP 40000 reachable only by the audio source (see AUDIO_BIND)"
   echo "  - TCP 8080 (status page) not public unless it is behind authentication"
 fi
 echo "Logs: journalctl -u $SERVICE -f"

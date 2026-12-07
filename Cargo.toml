@@ -1,6 +1,6 @@
 [package]
 name = "relay-server"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 rust-version = "1.75"
 description = "UDP audio relay server for the Radioware project"
