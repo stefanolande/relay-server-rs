@@ -33,28 +33,29 @@ docker build -t radioware/relay .
 ## Install on Debian (systemd)
 
 Each `vX.Y.Z` tag publishes a static x86_64 Linux binary on the GitHub Releases page.
-The archive also contains the systemd unit and an example config.
+The archive also contains the systemd unit, an example config and `install.sh`.
 
 ```sh
-V=0.8.0
-curl -LO https://github.com/stefanolande/relay-server-rs/releases/download/v$V/relay-server-$V-x86_64-unknown-linux-musl.tar.gz
-curl -LO https://github.com/stefanolande/relay-server-rs/releases/download/v$V/relay-server-$V-x86_64-unknown-linux-musl.tar.gz.sha256
-sha256sum -c relay-server-$V-x86_64-unknown-linux-musl.tar.gz.sha256
-tar xzf relay-server-$V-x86_64-unknown-linux-musl.tar.gz
-cd relay-server-$V-x86_64-unknown-linux-musl
-
-sudo install -m 755 relay-server /usr/local/bin/relay-server
-sudo install -m 644 relay-server.service /etc/systemd/system/relay-server.service
-# first install only: create the config, then edit the secrets
-sudo install -m 600 relay-server.env.example /etc/relay-server.env
-sudoedit /etc/relay-server.env
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now relay-server
-journalctl -u relay-server -f
+curl -fsSLO https://raw.githubusercontent.com/stefanolande/relay-server-rs/main/deploy/install.sh
+sudo bash install.sh                  # latest release; asks for the secrets on first install
 ```
 
-To upgrade, install the new binary and run `sudo systemctl restart relay-server`.
+The script:
+- downloads the release and verifies its checksum, then checks that the binary runs on this machine;
+- installs `/usr/local/bin/relay-server` and the systemd unit;
+- on first install, asks for the secrets and writes `/etc/relay-server.env` (mode 600);
+- enables and (re)starts the service, and shows the log if it fails to start.
+
+Rerun it at any time to upgrade; an existing config is never touched. Other options:
+
+```sh
+sudo bash install.sh --version 0.8.0            # a specific release
+sudo bash install.sh --from-file relay-server-0.8.0-x86_64-unknown-linux-musl.tar.gz
+sudo bash install.sh --uninstall                # keeps /etc/relay-server.env
+```
+
+Without a terminal (for example from automation), a first install puts the example config in place and does not start the service.
+Fill in `/etc/relay-server.env`, then run `sudo systemctl enable --now relay-server`.
 
 Firewall:
 - UDP 64123 must be open to everyone, because listeners ping it from anywhere.

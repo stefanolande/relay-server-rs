@@ -1,12 +1,12 @@
 name: Release
 
 # Tag vX.Y.Z -> test, build a static x86_64 Linux binary, publish a GitHub release.
-# Pushing a branch that changes this file runs the same build as a dry run (no release).
+# Pushing a branch that changes this file or deploy/ runs the same build as a dry run (no release).
 on:
   push:
     tags: ['v*']
     branches: ['**']
-    paths: ['.github/workflows/release.yml']
+    paths: ['.github/workflows/release.yml', 'deploy/**']
   workflow_dispatch:
 
 permissions:
@@ -60,6 +60,35 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -l dist
+
+      - name: Test install script (systemd on the runner)
+        run: |
+          shellcheck deploy/install.sh
+          archive="dist/relay-server-${{ steps.version.outputs.version }}-$TARGET.tar.gz"
+
+          # 1. no config and no terminal: example config installed, service not started
+          sudo deploy/install.sh --from-file "$archive" </dev/null
+          sudo test -f /etc/relay-server.env
+          ! systemctl is-active --quiet relay-server
+
+          # 2. with a config: service enabled, started, serving the status page
+          printf '%s\n' 'ENCRYPTION_KEY="k"' 'ENCRYPTION_SALT="s"' 'PING_SECRET="p \"quoted\""' 'WEB_URL=127.0.0.1' \
+            | sudo tee /etc/relay-server.env >/dev/null
+          sudo deploy/install.sh --from-file "$archive" </dev/null
+          systemctl is-active relay-server
+          systemctl is-enabled relay-server
+          curl -fsS http://127.0.0.1:8080/ | grep -q "Active radio clients"
+
+          # 3. running it again upgrades in place and restarts
+          sudo deploy/install.sh --from-file "$archive" </dev/null | tee install.log
+          grep -q "upgraded and restarted" install.log
+          systemctl is-active relay-server
+
+          # 4. uninstall removes the service but keeps the config
+          sudo deploy/install.sh --uninstall
+          test ! -e /usr/local/bin/relay-server
+          ! systemctl is-active --quiet relay-server
+          sudo test -f /etc/relay-server.env
 
       - uses: actions/upload-artifact@v4
         with:
