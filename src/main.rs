@@ -1,6 +1,7 @@
 //! Radioware relay server.
 //!
-//! * Listeners send an encrypted ping (`secret|uuid|epochSeconds`) to `CLIENTS_PORT` (UDP).
+//! * Listeners send an AES-256-GCM encrypted ping (`secret|uuid|epochSeconds`, see `crypto.rs`)
+//!   to `CLIENTS_PORT` (UDP). A replayed nonce is ignored.
 //! * Valid pings register the sender's address for `CLIENT_TTL` seconds.
 //! * Every datagram received on `AUDIO_PORT` (UDP) is forwarded to all registered listeners,
 //!   sent from the `CLIENTS_PORT` socket so it traverses the NAT mapping the ping opened.
@@ -13,13 +14,15 @@ mod http;
 mod log;
 mod ping;
 mod registry;
+mod replay;
 mod time;
 
 use allowlist::Allowlist;
 use config::Config;
 use crypto::Crypto;
 use ping::Ping;
-use registry::Registry;
+use registry::{Registration, Registry};
+use replay::ReplayCache;
 use std::io;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -71,7 +74,7 @@ async fn run(cfg: Config) -> io::Result<()> {
     let crypto = Crypto::new(&cfg.encryption_key, &cfg.encryption_salt);
 
     let clients_socket = bind_udp(&cfg.udp_bind, cfg.clients_port).await?;
-    let audio_socket = bind_udp(&cfg.udp_bind, cfg.audio_port).await?;
+    let audio_socket = bind_udp(&cfg.audio_bind, cfg.audio_port).await?;
     let listener = TcpListener::bind((cfg.web_url.as_str(), cfg.web_port))
         .await
         .map_err(|e| {
@@ -87,7 +90,7 @@ async fn run(cfg: Config) -> io::Result<()> {
         listener.local_addr()?
     );
 
-    let registry = Arc::new(Mutex::new(Registry::new(cfg.client_ttl)));
+    let registry = Arc::new(Mutex::new(Registry::new(cfg.client_ttl, cfg.max_clients)));
 
     tokio::select! {
         r = registration_loop(&clients_socket, &crypto, &registry, &cfg) => r,
@@ -113,7 +116,13 @@ async fn registration_loop(
 ) -> io::Result<()> {
     // Room for one extra byte so oversize pings are detected rather than silently truncated.
     let mut buf = vec![0u8; cfg.udp_packet_size + 1];
+    let mut replays = ReplayCache::new(cfg.ping_max_skew_secs);
+    let mut last_prune = time::now();
     loop {
+        if time::now().saturating_sub(last_prune) >= cfg.client_ttl {
+            last_prune = time::now();
+            replays.prune(last_prune.as_secs() as i64);
+        }
         let (n, src) = match socket.recv_from(&mut buf).await {
             Ok(v) => v,
             Err(e) => {
@@ -125,7 +134,7 @@ async fn registration_loop(
             debug!("ping from {src}: packet too large, ignored");
             continue;
         }
-        let Some(plain) = crypto.decrypt(&mut buf[..n]) else {
+        let Some((plain, nonce)) = crypto.decrypt(&mut buf[..n]) else {
             debug!("ping from {src}: cannot decrypt, ignored");
             continue;
         };
@@ -142,10 +151,17 @@ async fn registration_loop(
             debug!("ping from {src}: wrong secret or timestamp out of window, ignored");
             continue;
         }
-        if registry.lock().unwrap().register(src, ping.identifier, now) {
-            info!("client {src} registered");
-        } else {
-            debug!("client {src} refreshed");
+        if !replays.check_and_insert(nonce, now.as_secs() as i64) {
+            debug!("ping from {src}: replayed nonce, ignored");
+            continue;
+        }
+        match registry.lock().unwrap().register(src, ping.identifier, now) {
+            Registration::New => info!("client {src} registered"),
+            Registration::Refreshed => debug!("client {src} refreshed"),
+            Registration::Full => warn!(
+                "client {src} refused: MAX_CLIENTS ({}) listeners already registered",
+                cfg.max_clients
+            ),
         }
     }
 }

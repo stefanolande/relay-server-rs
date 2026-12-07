@@ -8,6 +8,8 @@ pub struct Config {
     pub web_url: String,
     pub web_port: u16,
     pub udp_bind: String,
+    pub audio_bind: String,
+    pub max_clients: usize,
     pub clients_port: u16,
     pub audio_port: u16,
     pub udp_packet_size: usize,
@@ -57,10 +59,15 @@ impl Config {
         }
         let secs = |v: u64| Duration::from_secs(v);
 
+        let udp_bind = get("UDP_BIND").unwrap_or_else(|| "0.0.0.0".into());
         let cfg = Config {
             web_url: get("WEB_URL").unwrap_or_else(|| "localhost".into()),
             web_port: num(&get, &mut errors, "WEB_PORT", 8080),
-            udp_bind: get("UDP_BIND").unwrap_or_else(|| "0.0.0.0".into()),
+            audio_bind: get("AUDIO_BIND")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| udp_bind.clone()),
+            udp_bind,
+            max_clients: num(&get, &mut errors, "MAX_CLIENTS", 100),
             clients_port: num(&get, &mut errors, "CLIENTS_PORT", 64123),
             audio_port: num(&get, &mut errors, "AUDIO_PORT", 40000),
             udp_packet_size: num(&get, &mut errors, "UDP_PACKET_SIZE", 8192),
@@ -92,6 +99,9 @@ impl Config {
         if cfg.udp_packet_size == 0 || cfg.udp_packet_size > 65_535 {
             errors.push("UDP_PACKET_SIZE must be between 1 and 65535".into());
         }
+        if cfg.max_clients == 0 {
+            errors.push("MAX_CLIENTS must be > 0".into());
+        }
         if cfg.client_expiration_check.is_zero() || cfg.sse_interval.is_zero() {
             errors.push("CLIENT_EXPIRATION_CHECK and SSE_INTERVAL must be > 0".into());
         }
@@ -105,14 +115,17 @@ impl Config {
     /// Loggable summary. Secrets are intentionally left out.
     pub fn summary(&self) -> String {
         format!(
-            "web={}:{} udp_bind={} clients_port={} audio_port={} audio_allowed_sources={} udp_packet_size={} client_ttl={}s \
+            "web={}:{} udp_bind={} audio_bind={} clients_port={} audio_port={} audio_allowed_sources={} max_clients={} \
+             udp_packet_size={} client_ttl={}s \
              expiration_check={}s ping_max_skew={}s sse_interval={}s",
             self.web_url,
             self.web_port,
             self.udp_bind,
+            self.audio_bind,
             self.clients_port,
             self.audio_port,
             self.audio_allowed_sources,
+            self.max_clients,
             self.udp_packet_size,
             self.client_ttl.as_secs(),
             self.client_expiration_check.as_secs(),
@@ -155,7 +168,38 @@ mod tests {
             ("localhost", 8080, 64123, 40000)
         );
         assert_eq!(c.client_ttl, Duration::from_secs(10));
+        assert_eq!(
+            (c.udp_bind.as_str(), c.audio_bind.as_str()),
+            ("0.0.0.0", "0.0.0.0")
+        );
+        assert_eq!(c.max_clients, 100);
         assert!(!c.summary().contains("xyz"), "no secrets in summary");
+    }
+
+    #[test]
+    fn audio_bind_defaults_to_udp_bind() {
+        let secrets = [
+            ("ENCRYPTION_KEY", "k"),
+            ("ENCRYPTION_SALT", "s"),
+            ("PING_SECRET", "p"),
+        ];
+        let c = load(&[secrets[0], secrets[1], secrets[2], ("UDP_BIND", "::")]).unwrap();
+        assert_eq!(c.audio_bind, "::");
+        let c = load(&[
+            secrets[0],
+            secrets[1],
+            secrets[2],
+            ("AUDIO_BIND", "127.0.0.1"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.udp_bind.as_str(), c.audio_bind.as_str()),
+            ("0.0.0.0", "127.0.0.1")
+        );
+        let err = load(&[secrets[0], secrets[1], secrets[2], ("MAX_CLIENTS", "0")])
+            .err()
+            .unwrap();
+        assert!(err.contains("MAX_CLIENTS"), "{err}");
     }
 
     #[test]

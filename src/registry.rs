@@ -8,19 +8,39 @@ use std::time::Duration;
 pub struct Registry {
     clients: HashMap<(SocketAddr, u128), Duration>,
     ttl: Duration,
+    max_clients: usize,
+}
+
+/// Outcome of [`Registry::register`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    New,
+    Refreshed,
+    /// The registry already holds `max_clients` listeners; the ping was ignored.
+    Full,
 }
 
 impl Registry {
-    pub fn new(ttl: Duration) -> Self {
+    pub fn new(ttl: Duration, max_clients: usize) -> Self {
         Self {
             clients: HashMap::new(),
             ttl,
+            max_clients,
         }
     }
 
-    /// Registers or refreshes a client. Returns `true` if it was not registered before.
-    pub fn register(&mut self, addr: SocketAddr, identifier: u128, now: Duration) -> bool {
-        self.clients.insert((addr, identifier), now).is_none()
+    /// Registers or refreshes a client. Known clients are always refreshed;
+    /// new ones are refused once `max_clients` are registered, which bounds outgoing bandwidth.
+    pub fn register(&mut self, addr: SocketAddr, identifier: u128, now: Duration) -> Registration {
+        if let Some(seen) = self.clients.get_mut(&(addr, identifier)) {
+            *seen = now;
+            return Registration::Refreshed;
+        }
+        if self.clients.len() >= self.max_clients {
+            return Registration::Full;
+        }
+        self.clients.insert((addr, identifier), now);
+        Registration::New
     }
 
     /// Drops clients not seen for `ttl`, calling `on_expire` for each.
@@ -78,18 +98,26 @@ mod tests {
 
     #[test]
     fn register_refresh_and_expire() {
-        let mut r = Registry::new(Duration::from_secs(10));
+        let mut r = Registry::new(Duration::from_secs(10), 100);
         let a = addr("10.0.0.1:5000");
-        assert!(r.register(a, 1, Duration::from_secs(100)));
-        assert!(
-            !r.register(a, 1, Duration::from_secs(105)),
+        assert_eq!(
+            r.register(a, 1, Duration::from_secs(100)),
+            Registration::New
+        );
+        assert_eq!(
+            r.register(a, 1, Duration::from_secs(105)),
+            Registration::Refreshed,
             "refresh is not a new client"
         );
-        assert!(
+        assert_eq!(
             r.register(a, 2, Duration::from_secs(105)),
+            Registration::New,
             "other identifier on same address"
         );
-        assert!(r.register(addr("10.0.0.2:5000"), 1, Duration::from_secs(100)));
+        assert_eq!(
+            r.register(addr("10.0.0.2:5000"), 1, Duration::from_secs(100)),
+            Registration::New
+        );
         assert_eq!(r.len(), 3);
 
         let mut expired = vec![];
@@ -106,8 +134,26 @@ mod tests {
     }
 
     #[test]
+    fn refuses_new_clients_when_full() {
+        let mut r = Registry::new(Duration::from_secs(10), 2);
+        let (a, b, c) = (addr("10.0.0.1:1"), addr("10.0.0.2:1"), addr("10.0.0.3:1"));
+        assert_eq!(r.register(a, 1, Duration::from_secs(1)), Registration::New);
+        assert_eq!(r.register(b, 1, Duration::from_secs(1)), Registration::New);
+        assert_eq!(r.register(c, 1, Duration::from_secs(1)), Registration::Full);
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r.register(a, 1, Duration::from_secs(2)),
+            Registration::Refreshed,
+            "existing clients keep refreshing when full"
+        );
+        r.expire(Duration::from_secs(11), |_| {});
+        assert_eq!(r.len(), 1, "b expired, a was refreshed");
+        assert_eq!(r.register(c, 1, Duration::from_secs(11)), Registration::New);
+    }
+
+    #[test]
     fn json() {
-        let mut r = Registry::new(Duration::from_secs(10));
+        let mut r = Registry::new(Duration::from_secs(10), 100);
         assert_eq!(r.to_json(), r#"{"clients":[]}"#);
         r.register(addr("10.0.0.2:6000"), 1, Duration::from_millis(1_500));
         r.register(addr("[::1]:7000"), 1, Duration::from_secs(0));

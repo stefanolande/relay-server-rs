@@ -1,14 +1,17 @@
 [Unit]
 Description=Radioware relay server
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
+# AUDIO_BIND may be a Tailscale IP that appears only once tailscaled is up: the bind fails
+# until then, so keep retrying instead of giving up after systemd's default 5 starts.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/relay-server
 EnvironmentFile=/etc/relay-server.env
 DynamicUser=yes
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 # Exit code 2 means invalid configuration: fix /etc/relay-server.env instead of restart-looping.
 RestartPreventExitStatus=2
 

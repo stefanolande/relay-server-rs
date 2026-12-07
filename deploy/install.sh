@@ -123,7 +123,7 @@ ask() { # ask VAR "prompt" [default] [secret]
 }
 
 configured=yes
-key="" salt="" ping="" sources="" web=""
+key="" salt="" ping="" audio_bind="" sources="" web=""
 if [ -f "$ENV_FILE" ]; then
   echo "keeping existing config $ENV_FILE"
 elif (exec </dev/tty) 2>/dev/null; then
@@ -132,7 +132,17 @@ elif (exec </dev/tty) 2>/dev/null; then
   ask key "ENCRYPTION_KEY" "" secret
   ask salt "ENCRYPTION_SALT" "" secret
   ask ping "PING_SECRET" "" secret
-  ask sources "IPs/CIDRs allowed to send audio (AUDIO_ALLOWED_SOURCES, empty = anyone)" ""
+  # The audio source normally reaches the relay over Tailscale: suggest this machine's tailnet IP.
+  ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+  if [ -n "$ts_ip" ]; then
+    bind_default=$ts_ip sources_default=100.64.0.0/10
+    echo "Tailscale detected: audio will be accepted on $ts_ip (tailnet only)."
+  else
+    bind_default=127.0.0.1 sources_default=127.0.0.1
+    echo "Tailscale not detected: audio will be accepted from this machine only."
+  fi
+  ask audio_bind "Audio input bind address (AUDIO_BIND: this machine's Tailscale IP, or 127.0.0.1 if the source runs here)" "$bind_default"
+  ask sources "IPs/CIDRs allowed to send audio (AUDIO_ALLOWED_SOURCES: the source's Tailscale IP, or 100.64.0.0/10 for the whole tailnet)" "$sources_default"
   ask web "Web page bind address (WEB_URL)" "127.0.0.1"
   (
     umask 077
@@ -141,6 +151,7 @@ elif (exec </dev/tty) 2>/dev/null; then
       echo "ENCRYPTION_KEY=$(quote "$key")"
       echo "ENCRYPTION_SALT=$(quote "$salt")"
       echo "PING_SECRET=$(quote "$ping")"
+      echo "AUDIO_BIND=$(quote "$audio_bind")"
       echo "AUDIO_ALLOWED_SOURCES=$(quote "$sources")"
       echo "WEB_URL=$(quote "$web")"
       echo "WEB_PORT=8080"
@@ -178,8 +189,9 @@ if [ -n "$previous" ]; then
   echo "relay-server upgraded and restarted."
 else
   echo "relay-server is running. Remember the firewall:"
-  echo "  - UDP 64123 open to everyone (listener pings)"
-  echo "  - UDP 40000 open only to the audio source"
+  echo "  - UDP 64123 open to everyone (listener pings): forward it on the router, and"
+  echo "    'sudo ufw allow 64123/udp' if ufw is active"
+  echo "  - UDP 40000 only on AUDIO_BIND (the Tailscale IP), never forwarded on the router"
   echo "  - TCP 8080 (status page) not public unless it is behind authentication"
 fi
 echo "Logs: journalctl -u $SERVICE -f"
