@@ -216,10 +216,11 @@ impl Rejections {
         self.count += 1;
         debug!("audio packet from {src} not in AUDIO_ALLOWED_SOURCES, dropped");
         let now = std::time::Instant::now();
-        if self
-            .last_warn
-            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(10))
-        {
+        let due = match self.last_warn {
+            None => true,
+            Some(t) => now.duration_since(t) >= Duration::from_secs(10),
+        };
+        if due {
             warn!("dropped {} audio packet(s) from addresses not in AUDIO_ALLOWED_SOURCES (latest: {src})", self.count);
             self.count = 0;
             self.last_warn = Some(now);
