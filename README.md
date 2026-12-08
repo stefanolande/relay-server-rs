@@ -92,3 +92,9 @@ The workflow refuses a tag that doesn't match `Cargo.toml`.
   `lastSeen` is ISO-8601 UTC with a `Z` suffix.
 - Only `index.html` is served, and it is embedded in the binary. The old server exposed the whole `static/` directory.
 - Ping UUIDs must use the canonical `8-4-4-4-12` form. Java's `UUID.fromString` also accepted shortened groups.
+
+
+## Operations
+
+How this is deployed and run (hosts, ports, runbooks, sanitized configs) is documented in the private
+[stefanolande/radioware-infra](https://github.com/stefanolande/radioware-infra) repo.
