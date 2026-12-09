@@ -32,8 +32,6 @@ PBKDF2-HMAC-SHA256(`ENCRYPTION_KEY`, `ENCRYPTION_SALT`, 65 536 rounds, 256 bit).
 `0x02 | 12-byte random nonce | AES-256-GCM ciphertext | 16-byte tag`, AAD `radioware-ping-v2`,
 GCM key = HMAC-SHA256(master, `radioware-ping-v2 aes-gcm key`). Tampered pings fail the tag, and a nonce seen
 in the last 2 × `PING_MAX_SKEW` seconds is rejected, so a captured ping can't be replayed from another address.
-The original zero-IV AES-256-CBC ping (no integrity check) is no longer accepted: clients must be updated
-together with the relay (radioware-ios with v2 pings).
 
 ## Build / run
 
@@ -77,18 +75,3 @@ Firewall:
 
 To publish a release, bump `version` in `Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
 The workflow refuses a tag that doesn't match `Cargo.toml`.
-
-## Differences from the Scala version
-
-- **Ping timestamps are checked in both directions.** The old check accepted any past timestamp, which allowed replays.
-  A client whose clock is more than `PING_MAX_SKEW` behind is now rejected.
-- The AES key is derived once at startup instead of on every packet.
-- Secrets are no longer logged.
-- New, opt-in: `AUDIO_ALLOWED_SOURCES` restricts who can send audio. If it's unset, everything is relayed as before, and a warning is logged at startup.
-  Dropped packets are logged at most once every 10 s, with a count.
-- A failure sending to one client, or a bad datagram, is logged and skipped instead of stopping the relay.
-  Fatal errors exit with a non-zero code, and SIGTERM shuts down cleanly.
-- `/api/clients` keeps the SSE connection open and pushes updates. The JSON `ip` field no longer has the leading `/` that Java added.
-  `lastSeen` is ISO-8601 UTC with a `Z` suffix.
-- Only `index.html` is served, and it is embedded in the binary. The old server exposed the whole `static/` directory.
-- Ping UUIDs must use the canonical `8-4-4-4-12` form. Java's `UUID.fromString` also accepted shortened groups.
