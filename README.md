@@ -24,6 +24,33 @@ It keeps the same wire protocol and ports, so existing clients work unchanged.
 | `SSE_INTERVAL` | `1` | seconds between updates on `/api/clients` |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
 
+## HTTP endpoints
+
+All on `WEB_URL:WEB_PORT` (keep it on localhost: the counters show listener and source addresses).
+
+| Path | What |
+|---|---|
+| `GET /` | status page with the registered listeners |
+| `GET /api/clients` | the same list as Server-Sent Events, every `SSE_INTERVAL` |
+| `GET /api/status` | JSON: uptime, listeners, the last audio datagram and how long ago, the current scan label and when it changed, packet counters, per-source detail |
+| `GET /metrics` | the same counters in Prometheus text format |
+
+Datagrams on `AUDIO_PORT` that start with `FF 00 01` are counted as scan labels (`FF 00 01 <UTF-8 label>`, sent by
+radioware-source), everything else as audio. Both are forwarded unchanged. The source only sends audio while the
+squelch is open, so a stale `lastAudio` with a fresh `lastLabel` means the source is alive but nothing is being
+received; both stale means nothing reaches the relay. Counters reset when the relay restarts, and the label's
+`changed` time is when this relay first saw it.
+
+```sh
+curl -s localhost:8080/api/status
+curl -s localhost:8080/metrics | grep -v '^#'
+```
+
+Main metrics: `relay_source_last_packet_timestamp_seconds{source,kind}` (`time() - …` gives the age),
+`relay_source_packets_total{source,kind}`, `relay_packets_forwarded_total`, `relay_packets_dropped_total{reason}`,
+`relay_clients`, `relay_label_info{label}`, `relay_label_last_change_timestamp_seconds`, `relay_uptime_seconds`.
+Up to 8 source addresses are tracked (least recently seen replaced).
+
 ## Ping format
 
 Listeners send `secret|uuid|epochSeconds` every second. The AES master key is
