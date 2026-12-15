@@ -107,7 +107,12 @@ async fn handle(mut stream: TcpStream, state: &State) -> io::Result<()> {
 fn snapshot(state: &State, render: fn(&Stats, Duration, usize, usize) -> String) -> String {
     let clients = state.registry.lock().unwrap().len();
     let now = crate::time::now();
-    render(&state.stats.lock().unwrap(), now, clients, state.max_clients)
+    render(
+        &state.stats.lock().unwrap(),
+        now,
+        clients,
+        state.max_clients,
+    )
 }
 
 async fn read_head(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {

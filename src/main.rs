@@ -229,10 +229,7 @@ async fn forward_loop(
             warn!("audio packet from {src} larger than UDP_PACKET_SIZE ({packet_size}), dropped");
             continue;
         }
-        let kind = stats
-            .lock()
-            .unwrap()
-            .record_in(src, &buf[..n], time::now());
+        let kind = stats.lock().unwrap().record_in(src, &buf[..n], time::now());
         registry.lock().unwrap().destinations(&mut destinations);
         let (mut sent, mut failed) = (0, 0);
         for dest in &destinations {
@@ -248,7 +245,11 @@ async fn forward_loop(
         stats.lock().unwrap().record_forward(sent, failed);
         debug!(
             "forwarded {n} bytes ({}) from {src} to {} clients",
-            if kind == Kind::Label { "label" } else { "audio" },
+            if kind == Kind::Label {
+                "label"
+            } else {
+                "audio"
+            },
             destinations.len()
         );
     }

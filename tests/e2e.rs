@@ -309,7 +309,10 @@ fn reports_status_and_metrics() {
 
     let status = http_get(web_port, "/api/status");
     assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
-    assert!(status.contains("Content-Type: application/json"), "{status}");
+    assert!(
+        status.contains("Content-Type: application/json"),
+        "{status}"
+    );
     assert!(
         status.contains(r#""clients":0,"maxClients":100,"lastAudio":null,"label":null"#),
         "{status}"
@@ -324,8 +327,12 @@ fn reports_status_and_metrics() {
     let mut label = vec![0xFF, 0x00, 0x01];
     label.extend_from_slice("Deci Tower".as_bytes());
     source.send_to(&label, ("127.0.0.1", audio_port)).unwrap();
-    source.send_to(&[0x78; 40], ("127.0.0.1", audio_port)).unwrap();
-    source.send_to(&[0x78; 40], ("127.0.0.1", audio_port)).unwrap();
+    source
+        .send_to(&[0x78; 40], ("127.0.0.1", audio_port))
+        .unwrap();
+    source
+        .send_to(&[0x78; 40], ("127.0.0.1", audio_port))
+        .unwrap();
     let mut buf = [0u8; 2048];
     for _ in 0..3 {
         client.recv_from(&mut buf).expect("relayed");
@@ -363,7 +370,7 @@ fn reports_status_and_metrics() {
             "missing {line:?} in {metrics}"
         );
     }
-    assert!(metrics
-        .lines()
-        .any(|l| l.starts_with(r#"relay_source_last_packet_timestamp_seconds{source="127.0.0.1",kind="audio"} "#)));
+    assert!(metrics.lines().any(|l| l.starts_with(
+        r#"relay_source_last_packet_timestamp_seconds{source="127.0.0.1",kind="audio"} "#
+    )));
 }

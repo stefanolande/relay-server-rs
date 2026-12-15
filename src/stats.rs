@@ -246,8 +246,16 @@ impl Stats {
             "Start time of the relay since the Unix epoch.",
         );
         let _ = writeln!(s, "relay_start_time_seconds {:.3}", secs(self.started));
-        gauge(&mut s, "relay_uptime_seconds", "Seconds since the relay started.");
-        let _ = writeln!(s, "relay_uptime_seconds {:.3}", secs(age(now, self.started)));
+        gauge(
+            &mut s,
+            "relay_uptime_seconds",
+            "Seconds since the relay started.",
+        );
+        let _ = writeln!(
+            s,
+            "relay_uptime_seconds {:.3}",
+            secs(age(now, self.started))
+        );
         gauge(&mut s, "relay_clients", "Registered listeners.");
         let _ = writeln!(s, "relay_clients {clients}");
         gauge(&mut s, "relay_max_clients", "MAX_CLIENTS.");
@@ -548,7 +556,9 @@ mod tests {
         s.record_in(pi, &label("Say \"hi\"\\\n"), t(20));
         let json = s.to_json(t(21), 0, 1);
         assert!(
-            json.contains(r#""label":{"text":"Say \"hi\"\\\n","changed":{"at":"1970-01-01T00:00:20.000Z""#),
+            json.contains(
+                r#""label":{"text":"Say \"hi\"\\\n","changed":{"at":"1970-01-01T00:00:20.000Z""#
+            ),
             "{json}"
         );
         let m = s.to_prometheus(t(21), 0, 1);
