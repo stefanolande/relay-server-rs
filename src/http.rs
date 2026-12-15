@@ -1,7 +1,9 @@
-//! Tiny HTTP/1.1 server: `GET /` (status page) and `GET /api/clients` (Server-Sent Events).
-//! Hand-rolled on purpose: two routes don't justify a web framework's memory and binary size.
+//! Tiny HTTP/1.1 server: `GET /` (status page), `GET /api/clients` (Server-Sent Events),
+//! `GET /api/status` (JSON counters) and `GET /metrics` (Prometheus text).
+//! Hand-rolled on purpose: four routes don't justify a web framework's memory and binary size.
 
 use crate::registry::Registry;
+use crate::stats::Stats;
 use crate::{debug, warn};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -14,11 +16,15 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 const MAX_CONNECTIONS: usize = 64;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn serve(
-    listener: TcpListener,
-    registry: Arc<Mutex<Registry>>,
-    sse_interval: Duration,
-) -> io::Result<()> {
+/// What the HTTP handlers read.
+pub struct State {
+    pub registry: Arc<Mutex<Registry>>,
+    pub stats: Arc<Mutex<Stats>>,
+    pub sse_interval: Duration,
+    pub max_clients: usize,
+}
+
+pub async fn serve(listener: TcpListener, state: Arc<State>) -> io::Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -33,21 +39,17 @@ pub async fn serve(
             debug!("http: too many connections, dropping {peer}");
             continue;
         };
-        let registry = registry.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle(stream, &registry, sse_interval).await {
+            if let Err(e) = handle(stream, &state).await {
                 debug!("http {peer}: {e}");
             }
         });
     }
 }
 
-async fn handle(
-    mut stream: TcpStream,
-    registry: &Mutex<Registry>,
-    sse_interval: Duration,
-) -> io::Result<()> {
+async fn handle(mut stream: TcpStream, state: &State) -> io::Result<()> {
     let mut buf = [0u8; 2048];
     let len = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream, &mut buf))
         .await
@@ -73,7 +75,21 @@ async fn handle(
             )
             .await
         }
-        ("GET", "/api/clients") => sse(stream, registry, sse_interval).await,
+        ("GET", "/api/clients") => sse(stream, &state.registry, state.sse_interval).await,
+        ("GET", "/api/status") => {
+            let body = snapshot(state, Stats::to_json);
+            respond(&mut stream, "200 OK", "application/json", &body).await
+        }
+        ("GET", "/metrics") => {
+            let body = snapshot(state, Stats::to_prometheus);
+            respond(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &body,
+            )
+            .await
+        }
         ("GET", _) => respond(&mut stream, "404 Not Found", "text/plain", "Not Found\n").await,
         _ => {
             respond(
@@ -85,6 +101,13 @@ async fn handle(
             .await
         }
     }
+}
+
+/// Renders the counters. The registry lock is released before the stats lock is taken.
+fn snapshot(state: &State, render: fn(&Stats, Duration, usize, usize) -> String) -> String {
+    let clients = state.registry.lock().unwrap().len();
+    let now = crate::time::now();
+    render(&state.stats.lock().unwrap(), now, clients, state.max_clients)
 }
 
 async fn read_head(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {

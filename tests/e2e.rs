@@ -286,3 +286,84 @@ fn v2_pings_register_and_cannot_be_replayed() {
         "legacy zero-IV pings are no longer accepted"
     );
 }
+
+fn http_get(web_port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", web_port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn reports_status_and_metrics() {
+    let (clients_port, audio_port, web_port) = (46153, 46154, 46155);
+    let _server = start_with(
+        clients_port,
+        audio_port,
+        web_port,
+        &[("AUDIO_ALLOWED_SOURCES", "127.0.0.1")],
+    );
+
+    let status = http_get(web_port, "/api/status");
+    assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+    assert!(status.contains("Content-Type: application/json"), "{status}");
+    assert!(
+        status.contains(r#""clients":0,"maxClients":100,"lastAudio":null,"label":null"#),
+        "{status}"
+    );
+
+    let client = listener();
+    ping_to(&client, SECRET, now_secs(), clients_port);
+    ping_to(&client, "nope", now_secs(), clients_port);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut label = vec![0xFF, 0x00, 0x01];
+    label.extend_from_slice("Deci Tower".as_bytes());
+    source.send_to(&label, ("127.0.0.1", audio_port)).unwrap();
+    source.send_to(&[0x78; 40], ("127.0.0.1", audio_port)).unwrap();
+    source.send_to(&[0x78; 40], ("127.0.0.1", audio_port)).unwrap();
+    let mut buf = [0u8; 2048];
+    for _ in 0..3 {
+        client.recv_from(&mut buf).expect("relayed");
+    }
+    let intruder = UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2");
+    intruder.send_to(b"x", ("127.0.0.1", audio_port)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let status = http_get(web_port, "/api/status");
+    let source_port = source.local_addr().unwrap().port();
+    for want in [
+        r#""clients":1,"#.to_string(),
+        r#""label":{"text":"Deci Tower","changed":{"at":"#.to_string(),
+        r#""packets":{"in":3,"forwarded":3,"forwardErrors":0,"droppedNotAllowed":1,"droppedTooLarge":0}"#.to_string(),
+        r#""pings":{"accepted":1,"rejected":1,"clientsRefused":0}"#.to_string(),
+        format!(r#""sources":[{{"ip":"127.0.0.1","port":{source_port},"audioPackets":2,"labelPackets":1,"lastAudio":{{"at":"#),
+    ] {
+        assert!(status.contains(&want), "missing {want} in {status}");
+    }
+    assert!(!status.contains(r#""lastAudio":null"#), "{status}");
+
+    let metrics = http_get(web_port, "/metrics");
+    assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+    assert!(metrics.contains("Content-Type: text/plain; version=0.0.4"));
+    for line in [
+        "relay_clients 1",
+        r#"relay_source_packets_total{source="127.0.0.1",kind="audio"} 2"#,
+        r#"relay_source_packets_total{source="127.0.0.1",kind="label"} 1"#,
+        "relay_packets_forwarded_total 3",
+        r#"relay_packets_dropped_total{reason="not_allowed"} 1"#,
+        r#"relay_label_info{label="Deci Tower"} 1"#,
+    ] {
+        assert!(
+            metrics.lines().any(|l| l == line),
+            "missing {line:?} in {metrics}"
+        );
+    }
+    assert!(metrics
+        .lines()
+        .any(|l| l.starts_with(r#"relay_source_last_packet_timestamp_seconds{source="127.0.0.1",kind="audio"} "#)));
+}

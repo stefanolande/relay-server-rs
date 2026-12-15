@@ -5,7 +5,8 @@
 //! * Valid pings register the sender's address for `CLIENT_TTL` seconds.
 //! * Every datagram received on `AUDIO_PORT` (UDP) is forwarded to all registered listeners,
 //!   sent from the `CLIENTS_PORT` socket so it traverses the NAT mapping the ping opened.
-//! * `GET /` shows a status page, `GET /api/clients` streams the client list as Server-Sent Events.
+//! * `GET /` shows a status page, `GET /api/clients` streams the client list as Server-Sent Events,
+//!   `GET /api/status` (JSON) and `GET /metrics` (Prometheus) report traffic counters, see `stats.rs`.
 
 mod allowlist;
 mod config;
@@ -15,6 +16,7 @@ mod log;
 mod ping;
 mod registry;
 mod replay;
+mod stats;
 mod time;
 
 use allowlist::Allowlist;
@@ -23,6 +25,7 @@ use crypto::Crypto;
 use ping::Ping;
 use registry::{Registration, Registry};
 use replay::ReplayCache;
+use stats::{Kind, Stats};
 use std::io;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -91,12 +94,19 @@ async fn run(cfg: Config) -> io::Result<()> {
     );
 
     let registry = Arc::new(Mutex::new(Registry::new(cfg.client_ttl, cfg.max_clients)));
+    let stats = Arc::new(Mutex::new(Stats::new(time::now())));
+    let state = http::State {
+        registry: registry.clone(),
+        stats: stats.clone(),
+        sse_interval: cfg.sse_interval,
+        max_clients: cfg.max_clients,
+    };
 
     tokio::select! {
-        r = registration_loop(&clients_socket, &crypto, &registry, &cfg) => r,
+        r = registration_loop(&clients_socket, &crypto, &registry, &stats, &cfg) => r,
         r = expiry_loop(&registry, cfg.client_expiration_check) => r,
-        r = forward_loop(&audio_socket, &clients_socket, &registry, &cfg.audio_allowed_sources, cfg.udp_packet_size) => r,
-        r = http::serve(listener, registry.clone(), cfg.sse_interval) => r,
+        r = forward_loop(&audio_socket, &clients_socket, &registry, &stats, &cfg.audio_allowed_sources, cfg.udp_packet_size) => r,
+        r = http::serve(listener, Arc::new(state)) => r,
         _ = shutdown_signal() => Ok(()),
     }
 }
@@ -112,6 +122,7 @@ async fn registration_loop(
     socket: &UdpSocket,
     crypto: &Crypto,
     registry: &Mutex<Registry>,
+    stats: &Mutex<Stats>,
     cfg: &Config,
 ) -> io::Result<()> {
     // Room for one extra byte so oversize pings are detected rather than silently truncated.
@@ -130,38 +141,48 @@ async fn registration_loop(
                 continue;
             }
         };
-        if n > cfg.udp_packet_size {
-            debug!("ping from {src}: packet too large, ignored");
-            continue;
-        }
-        let Some((plain, nonce)) = crypto.decrypt(&mut buf[..n]) else {
-            debug!("ping from {src}: cannot decrypt, ignored");
-            continue;
-        };
-        let Some(ping) = Ping::parse(plain) else {
-            debug!("ping from {src}: malformed, ignored");
-            continue;
-        };
         let now = time::now();
-        if !ping.is_valid(
-            &cfg.ping_secret,
-            now.as_secs() as i64,
-            cfg.ping_max_skew_secs,
-        ) {
-            debug!("ping from {src}: wrong secret or timestamp out of window, ignored");
-            continue;
-        }
-        if !replays.check_and_insert(nonce, now.as_secs() as i64) {
-            debug!("ping from {src}: replayed nonce, ignored");
-            continue;
-        }
+        let checked: Result<Ping, &str> = 'check: {
+            if n > cfg.udp_packet_size {
+                break 'check Err("packet too large");
+            }
+            let Some((plain, nonce)) = crypto.decrypt(&mut buf[..n]) else {
+                break 'check Err("cannot decrypt");
+            };
+            let Some(ping) = Ping::parse(plain) else {
+                break 'check Err("malformed");
+            };
+            if !ping.is_valid(
+                &cfg.ping_secret,
+                now.as_secs() as i64,
+                cfg.ping_max_skew_secs,
+            ) {
+                break 'check Err("wrong secret or timestamp out of window");
+            }
+            if !replays.check_and_insert(nonce, now.as_secs() as i64) {
+                break 'check Err("replayed nonce");
+            }
+            Ok(ping)
+        };
+        let ping = match checked {
+            Ok(ping) => ping,
+            Err(why) => {
+                debug!("ping from {src}: {why}, ignored");
+                stats.lock().unwrap().ping_rejected();
+                continue;
+            }
+        };
+        stats.lock().unwrap().ping_accepted();
         match registry.lock().unwrap().register(src, ping.identifier, now) {
             Registration::New => info!("client {src} registered"),
             Registration::Refreshed => debug!("client {src} refreshed"),
-            Registration::Full => warn!(
-                "client {src} refused: MAX_CLIENTS ({}) listeners already registered",
-                cfg.max_clients
-            ),
+            Registration::Full => {
+                stats.lock().unwrap().client_refused();
+                warn!(
+                    "client {src} refused: MAX_CLIENTS ({}) listeners already registered",
+                    cfg.max_clients
+                )
+            }
         }
     }
 }
@@ -183,6 +204,7 @@ async fn forward_loop(
     audio: &UdpSocket,
     clients: &UdpSocket,
     registry: &Mutex<Registry>,
+    stats: &Mutex<Stats>,
     allowed: &Allowlist,
     packet_size: usize,
 ) -> io::Result<()> {
@@ -198,22 +220,35 @@ async fn forward_loop(
             }
         };
         if !allowed.allows(src.ip()) {
+            stats.lock().unwrap().dropped_not_allowed();
             rejected.record(src);
             continue;
         }
         if n > packet_size {
+            stats.lock().unwrap().dropped_too_large();
             warn!("audio packet from {src} larger than UDP_PACKET_SIZE ({packet_size}), dropped");
             continue;
         }
+        let kind = stats
+            .lock()
+            .unwrap()
+            .record_in(src, &buf[..n], time::now());
         registry.lock().unwrap().destinations(&mut destinations);
+        let (mut sent, mut failed) = (0, 0);
         for dest in &destinations {
             // A failing destination must not stop the relay for everyone else.
-            if let Err(e) = clients.send_to(&buf[..n], dest).await {
-                debug!("forward to {dest} failed: {e}");
+            match clients.send_to(&buf[..n], dest).await {
+                Ok(_) => sent += 1,
+                Err(e) => {
+                    failed += 1;
+                    debug!("forward to {dest} failed: {e}");
+                }
             }
         }
+        stats.lock().unwrap().record_forward(sent, failed);
         debug!(
-            "forwarded {n} bytes from {src} to {} clients",
+            "forwarded {n} bytes ({}) from {src} to {} clients",
+            if kind == Kind::Label { "label" } else { "audio" },
             destinations.len()
         );
     }
