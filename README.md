@@ -60,6 +60,10 @@ PBKDF2-HMAC-SHA256(`ENCRYPTION_KEY`, `ENCRYPTION_SALT`, 65 536 rounds, 256 bit).
 GCM key = HMAC-SHA256(master, `radioware-ping-v2 aes-gcm key`). Tampered pings fail the tag, and a nonce seen
 in the last 2 × `PING_MAX_SKEW` seconds is rejected, so a captured ping can't be replayed from another address.
 
+A valid ping that registers or refreshes the sender gets the 3-byte ack `FF 00 02` back from the clients port.
+Anything else (invalid, replayed, or refused by `MAX_CLIENTS`) gets no reply. `FF 00` is the reserved
+non-Opus prefix for non-audio datagrams: `01` is the channel label, `02` is the ack.
+
 ## Build / run
 
 ```sh

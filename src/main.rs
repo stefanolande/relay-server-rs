@@ -2,6 +2,7 @@
 //!
 //! * Listeners send an AES-256-GCM encrypted ping (`secret|uuid|epochSeconds`, see `crypto.rs`)
 //!   to `CLIENTS_PORT` (UDP). A replayed nonce is ignored.
+//! * Each valid ping that registers or refreshes the sender gets `PING_ACK` back.
 //! * Valid pings register the sender's address for `CLIENT_TTL` seconds.
 //! * Every datagram received on `AUDIO_PORT` (UDP) is forwarded to all registered listeners,
 //!   sent from the `CLIENTS_PORT` socket so it traverses the NAT mapping the ping opened.
@@ -31,6 +32,10 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
+
+/// Reply to a valid ping that registered or refreshed the sender. `FF 00` is not valid Opus and
+/// marks non-audio datagrams (`FF 00 01` is the channel label). Invalid or refused pings get nothing.
+const PING_ACK: [u8; 3] = [0xFF, 0x00, 0x02];
 
 fn main() -> ExitCode {
     let cfg = match Config::from_env() {
@@ -181,8 +186,12 @@ async fn registration_loop(
                 warn!(
                     "client {src} refused: MAX_CLIENTS ({}) listeners already registered",
                     cfg.max_clients
-                )
+                );
+                continue;
             }
+        }
+        if let Err(e) = socket.send_to(&PING_ACK, src).await {
+            debug!("ack to {src} failed: {e}");
         }
     }
 }
