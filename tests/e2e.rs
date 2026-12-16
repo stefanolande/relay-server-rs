@@ -50,10 +50,14 @@ fn start_with(clients_port: u16, audio_port: u16, web_port: u16, extra: &[(&str,
 
 /// v2 ping: `0x02 | nonce | AES-256-GCM(ciphertext) | tag`, see src/crypto.rs.
 fn encrypt_v2(plain: &str, nonce: [u8; 12]) -> Vec<u8> {
+    encrypt_v2_with_key(KEY, plain, nonce)
+}
+
+fn encrypt_v2_with_key(enc_key: &str, plain: &str, nonce: [u8; 12]) -> Vec<u8> {
     use aes_gcm::aead::{AeadInPlace, KeyInit};
     use hmac::Mac;
     let mut master = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(KEY.as_bytes(), SALT.as_bytes(), 65_536, &mut master);
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(enc_key.as_bytes(), SALT.as_bytes(), 65_536, &mut master);
     let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&master).unwrap();
     mac.update(b"radioware-ping-v2 aes-gcm key");
     let key: [u8; 32] = mac.finalize().into_bytes().into();
@@ -122,6 +126,27 @@ fn ping_to(sock: &UdpSocket, secret: &str, ts: i64, clients_port: u16) {
     sock.send_to(&msg, ("127.0.0.1", clients_port)).unwrap();
 }
 
+const ACK: [u8; 3] = [0xFF, 0x00, 0x02];
+
+/// Asserts the next datagram on `sock` is the ping ack, sent from the clients port.
+fn expect_ack(sock: &UdpSocket, clients_port: u16) {
+    let mut buf = [0u8; 64];
+    let (n, from) = sock.recv_from(&mut buf).expect("ping ack");
+    assert_eq!(&buf[..n], &ACK);
+    assert_eq!(
+        from.port(),
+        clients_port,
+        "ack must come from the clients port"
+    );
+}
+
+fn expect_silence(sock: &UdpSocket, what: &str) {
+    let mut buf = [0u8; 64];
+    if let Ok((n, _)) = sock.recv_from(&mut buf) {
+        panic!("{what}: unexpected reply {:02x?}", &buf[..n]);
+    }
+}
+
 fn sse_first_event() -> String {
     let mut s = TcpStream::connect(("127.0.0.1", WEB_PORT)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -159,7 +184,7 @@ fn relays_audio_only_to_validly_registered_clients() {
     garbage
         .send_to(b"hello", ("127.0.0.1", CLIENTS_PORT))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    expect_ack(&good, CLIENTS_PORT);
 
     let source = UdpSocket::bind("127.0.0.1:0").unwrap();
     let audio: Vec<u8> = (0..1200u32).map(|i| (i * 7) as u8).collect();
@@ -215,7 +240,7 @@ fn drops_audio_from_sources_outside_the_allowlist() {
 
     let client = listener();
     ping_to(&client, SECRET, now_secs(), clients_port);
-    std::thread::sleep(Duration::from_millis(300));
+    expect_ack(&client, clients_port);
     let mut buf = [0u8; 2048];
 
     // 127.0.0.2 is loopback too, but not in the list.
@@ -253,6 +278,7 @@ fn v2_pings_register_and_cannot_be_replayed() {
     client
         .send_to(&captured, ("127.0.0.1", clients_port))
         .unwrap();
+    expect_ack(&client, clients_port);
     let attacker = listener(); // replays the exact bytes from another address
     std::thread::sleep(Duration::from_millis(200));
     attacker
@@ -285,4 +311,52 @@ fn v2_pings_register_and_cannot_be_replayed() {
         legacy.recv_from(&mut buf).is_err(),
         "legacy zero-IV pings are no longer accepted"
     );
+}
+
+#[test]
+fn only_valid_registering_pings_get_an_ack() {
+    let (clients_port, audio_port, web_port) = (46153, 46154, 46155);
+    let _server = start_with(clients_port, audio_port, web_port, &[("MAX_CLIENTS", "1")]);
+
+    let client = listener();
+    let plain = format!(
+        "{SECRET}|51ba91bf-6b44-470f-9639-afb6687e34a5|{}",
+        now_secs()
+    );
+    let captured = encrypt_v2(&plain, [7; 12]);
+    client
+        .send_to(&captured, ("127.0.0.1", clients_port))
+        .unwrap();
+    expect_ack(&client, clients_port);
+    expect_silence(&client, "one ping, one ack");
+
+    // Refresh from the same address: acked again.
+    ping_to(&client, SECRET, now_secs(), clients_port);
+    expect_ack(&client, clients_port);
+
+    // Replayed bytes, from the same and from another address.
+    client
+        .send_to(&captured, ("127.0.0.1", clients_port))
+        .unwrap();
+    expect_silence(&client, "replayed ping");
+    let attacker = listener();
+    attacker
+        .send_to(&captured, ("127.0.0.1", clients_port))
+        .unwrap();
+    expect_silence(&attacker, "replayed ping from another address");
+
+    // Wrong key: cannot decrypt.
+    let wrong_key = listener();
+    wrong_key
+        .send_to(
+            &encrypt_v2_with_key("not-the-key", &plain, [9; 12]),
+            ("127.0.0.1", clients_port),
+        )
+        .unwrap();
+    expect_silence(&wrong_key, "undecryptable ping");
+
+    // Valid ping, but the registry is full.
+    let refused = listener();
+    ping_to(&refused, SECRET, now_secs(), clients_port);
+    expect_silence(&refused, "refused client");
 }

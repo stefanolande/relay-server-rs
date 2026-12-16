@@ -35,6 +35,10 @@ in the last 2 × `PING_MAX_SKEW` seconds is rejected, so a captured ping can't b
 The original zero-IV AES-256-CBC ping (no integrity check) is no longer accepted: clients must be updated
 together with the relay (radioware-ios with v2 pings).
 
+A valid ping that registers or refreshes the sender gets the 3-byte ack `FF 00 02` back from the clients port.
+Anything else (invalid, replayed, or refused by `MAX_CLIENTS`) gets no reply. `FF 00` is the reserved
+non-Opus prefix for non-audio datagrams: `01` is the channel label, `02` is the ack.
+
 ## Build / run
 
 ```sh
