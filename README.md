@@ -24,6 +24,33 @@ It keeps the same wire protocol and ports, so existing clients work unchanged.
 | `SSE_INTERVAL` | `1` | seconds between updates on `/api/clients` |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
 
+## HTTP endpoints
+
+All on `WEB_URL:WEB_PORT` (keep it on localhost: the counters show listener and source addresses).
+
+| Path | What |
+|---|---|
+| `GET /` | status page with the registered listeners |
+| `GET /api/clients` | the same list as Server-Sent Events, every `SSE_INTERVAL` |
+| `GET /api/status` | JSON: uptime, listeners, the last audio datagram and how long ago, the current scan label and when it changed, packet counters, per-source detail |
+| `GET /metrics` | the same counters in Prometheus text format |
+
+Datagrams on `AUDIO_PORT` that start with `FF 00 01` are counted as scan labels (`FF 00 01 <UTF-8 label>`, sent by
+radioware-source), everything else as audio. Both are forwarded unchanged. The source only sends audio while the
+squelch is open, so a stale `lastAudio` with a fresh `lastLabel` means the source is alive but nothing is being
+received; both stale means nothing reaches the relay. Counters reset when the relay restarts, and the label's
+`changed` time is when this relay first saw it.
+
+```sh
+curl -s localhost:8080/api/status
+curl -s localhost:8080/metrics | grep -v '^#'
+```
+
+Main metrics: `relay_source_last_packet_timestamp_seconds{source,kind}` (`time() - …` gives the age),
+`relay_source_packets_total{source,kind}`, `relay_packets_forwarded_total`, `relay_packets_dropped_total{reason}`,
+`relay_clients`, `relay_label_info{label}`, `relay_label_last_change_timestamp_seconds`, `relay_uptime_seconds`.
+Up to 8 source addresses are tracked (least recently seen replaced).
+
 ## Ping format
 
 Listeners send `secret|uuid|epochSeconds` every second. The AES master key is
@@ -32,8 +59,6 @@ PBKDF2-HMAC-SHA256(`ENCRYPTION_KEY`, `ENCRYPTION_SALT`, 65 536 rounds, 256 bit).
 `0x02 | 12-byte random nonce | AES-256-GCM ciphertext | 16-byte tag`, AAD `radioware-ping-v2`,
 GCM key = HMAC-SHA256(master, `radioware-ping-v2 aes-gcm key`). Tampered pings fail the tag, and a nonce seen
 in the last 2 × `PING_MAX_SKEW` seconds is rejected, so a captured ping can't be replayed from another address.
-The original zero-IV AES-256-CBC ping (no integrity check) is no longer accepted: clients must be updated
-together with the relay (radioware-ios with v2 pings).
 
 A valid ping that registers or refreshes the sender gets the 3-byte ack `FF 00 02` back from the clients port.
 Anything else (invalid, replayed, or refused by `MAX_CLIENTS`) gets no reply. `FF 00` is the reserved
@@ -81,18 +106,3 @@ Firewall:
 
 To publish a release, bump `version` in `Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
 The workflow refuses a tag that doesn't match `Cargo.toml`.
-
-## Differences from the Scala version
-
-- **Ping timestamps are checked in both directions.** The old check accepted any past timestamp, which allowed replays.
-  A client whose clock is more than `PING_MAX_SKEW` behind is now rejected.
-- The AES key is derived once at startup instead of on every packet.
-- Secrets are no longer logged.
-- New, opt-in: `AUDIO_ALLOWED_SOURCES` restricts who can send audio. If it's unset, everything is relayed as before, and a warning is logged at startup.
-  Dropped packets are logged at most once every 10 s, with a count.
-- A failure sending to one client, or a bad datagram, is logged and skipped instead of stopping the relay.
-  Fatal errors exit with a non-zero code, and SIGTERM shuts down cleanly.
-- `/api/clients` keeps the SSE connection open and pushes updates. The JSON `ip` field no longer has the leading `/` that Java added.
-  `lastSeen` is ISO-8601 UTC with a `Z` suffix.
-- Only `index.html` is served, and it is embedded in the binary. The old server exposed the whole `static/` directory.
-- Ping UUIDs must use the canonical `8-4-4-4-12` form. Java's `UUID.fromString` also accepted shortened groups.
